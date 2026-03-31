@@ -20,8 +20,9 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.stereotype.Component;
 
 /**
- * JEDIS的属性配置，目前只给了jedis的客户端配置
- * 使用cluster模式，单节点需自行修改
+ * JEDIS 的属性配置，支持集群模式和单机模式
+ * 集群模式：配置 clusterNodes（多个节点用逗号分隔）
+ * 单机模式：配置 host、port、database
  * 默认无密码方式，可以更改配置
  */
 @Data
@@ -30,8 +31,17 @@ import org.springframework.stereotype.Component;
 public class RedisProperties {
 
     private int    expireSeconds;
+    
+    // 集群模式配置
     private String clusterNodes;
-    private String password = null;
+    
+    // 单机模式配置
     private String host;
-    private int    commandTimeout;
+    private int    port = 6379;
+    private int    database = 0;
+    private String password = null;
+    
+    // 超时配置
+    private int    commandTimeout = 2000;
+    private int    connectionTimeout = 2000;
 }

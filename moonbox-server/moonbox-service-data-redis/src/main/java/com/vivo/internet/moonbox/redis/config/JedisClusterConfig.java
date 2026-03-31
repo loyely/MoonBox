@@ -22,10 +22,13 @@ import org.springframework.context.annotation.Conditional;
 import org.springframework.context.annotation.Configuration;
 import redis.clients.jedis.HostAndPort;
 import redis.clients.jedis.JedisCluster;
+import redis.clients.jedis.JedisPool;
+import redis.clients.jedis.JedisPoolConfig;
 
 import javax.annotation.Resource;
 import java.util.HashSet;
 import java.util.Set;
+
 @Slf4j
 @Configuration
 public class JedisClusterConfig {
@@ -34,29 +37,72 @@ public class JedisClusterConfig {
     private RedisProperties redisProperties;
 
     /**
-     * 获取JedisCluster实例
-     * 注意：返回的JedisCluster是单例的，并且可以直接注入到其他类中去使用
-     * 当前只实现了redis集群模式，如果单节点部署，需要自行添加
-     * @return JedisCluster实例
+     * 获取 JedisCluster 实例（集群模式）
+     * 注意：返回的 JedisCluster 是单例的，并且可以直接注入到其他类中去使用
+     * @return JedisCluster 实例
      */
     @Bean
     @Conditional(RedisPropCondition.class)
     public JedisCluster getJedisCluster() {
+        // 只有在配置了 clusterNodes 时才创建集群连接
+        if (redisProperties.getClusterNodes() == null || redisProperties.getClusterNodes().trim().isEmpty()) {
+            return null;
+        }
+        
         try {
-            //获取服务器数组(这里要相信自己的输入，所以没有考虑空指针问题)
+            //获取服务器数组 (这里要相信自己的输入，所以没有考虑空指针问题)
             String[] serverArray = redisProperties.getClusterNodes().split(",");
             Set<HostAndPort> nodes = new HashSet<>();
 
-            // 遍历每个节点的地址，将其解析成主机名和端口号，并添加到nodes中保存
+            // 遍历每个节点的地址，将其解析成主机名和端口号，并添加到 nodes 中保存
             for (String ipPort : serverArray) {
                 String[] ipPortPair = ipPort.split(":");
                 nodes.add(new HostAndPort(ipPortPair[0].trim(), Integer.parseInt(ipPortPair[1].trim())));
             }
-            // 创建一个JedisCluster实例，并设置相关的参数，比如nodes、commandTimeout、poolConfig等
-            return new JedisCluster(nodes, redisProperties.getCommandTimeout(), 1000, 1,
+            // 创建一个 JedisCluster 实例，并设置相关的参数，比如 nodes、commandTimeout、poolConfig 等
+            return new JedisCluster(nodes, redisProperties.getConnectionTimeout(), redisProperties.getCommandTimeout(), 1,
                     redisProperties.getPassword(), new GenericObjectPoolConfig<>());
         } catch (Exception e) {
-            log.error("redis config init failed", e);
+            log.error("redis cluster config init failed", e);
+            return null;
+        }
+    }
+
+    /**
+     * 获取 JedisPool 实例（单机模式）
+     * 注意：返回的 JedisPool 是单例的，并且可以直接注入到其他类中去使用
+     * @return JedisPool 实例
+     */
+    @Bean
+    @Conditional(RedisPropCondition.class)
+    public JedisPool getJedisPool() {
+        // 只有在配置了 host 且没有配置 clusterNodes 时才创建单机连接池
+        if (redisProperties.getHost() == null || redisProperties.getHost().trim().isEmpty()
+            || (redisProperties.getClusterNodes() != null && !redisProperties.getClusterNodes().trim().isEmpty())) {
+            return null;
+        }
+        
+        try {
+            JedisPoolConfig poolConfig = new JedisPoolConfig();
+            poolConfig.setMaxTotal(8);
+            poolConfig.setMaxIdle(8);
+            poolConfig.setMinIdle(2);
+            poolConfig.setMaxWaitMillis(-1L);
+            
+            JedisPool jedisPool = new JedisPool(
+                poolConfig,
+                redisProperties.getHost(),
+                redisProperties.getPort(),
+                redisProperties.getConnectionTimeout(),
+                redisProperties.getPassword(),
+                redisProperties.getDatabase()
+            );
+            
+            log.info("redis standalone pool initialized for host: {}:{} database:{}", 
+                redisProperties.getHost(), redisProperties.getPort(), redisProperties.getDatabase());
+            return jedisPool;
+        } catch (Exception e) {
+            log.error("redis standalone pool config init failed", e);
             return null;
         }
     }

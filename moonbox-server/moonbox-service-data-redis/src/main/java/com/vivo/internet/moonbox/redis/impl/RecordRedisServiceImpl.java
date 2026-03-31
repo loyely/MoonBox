@@ -36,7 +36,9 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Conditional;
 import org.springframework.stereotype.Service;
 import org.springframework.util.CollectionUtils;
+import redis.clients.jedis.Jedis;
 import redis.clients.jedis.JedisCluster;
+import redis.clients.jedis.JedisPool;
 
 import java.util.HashMap;
 import java.util.List;
@@ -54,14 +56,28 @@ public class RecordRedisServiceImpl implements RecordRedisService {
     @Autowired(required = false)
     private JedisCluster jedisCluster;
 
+    @Autowired(required = false)
+    private JedisPool jedisPool;
+
     private static final Splitter sp= Splitter.on(',').omitEmptyStrings().trimResults();
+
+    /**
+     * 获取 Redis 连接（支持集群和单机模式）
+     * @return Jedis 实例
+     */
+    private Jedis getJedis() {
+        if (jedisPool != null) {
+            return jedisPool.getResource();
+        }
+        throw new RuntimeException("Redis connection not available. Please check your Redis configuration.");
+    }
 
     /**
      * 判断是否需要保存记录
      *
      * @param recordWrapper 记录包装器
      * @param recordTaskConfig 记录任务配置
-     * @param esRecordEntity ES记录实体
+     * @param esRecordEntity ES 记录实体
      * @return 唯一性模型，包括是否需要保存、唯一键等信息
      */
     @Override
@@ -76,9 +92,22 @@ public class RecordRedisServiceImpl implements RecordRedisService {
         List<String> fields =sp.splitToList(recordInterface.getUniqRecordDataFields());
         try {
             List<Object>values=getRequestFields(recordWrapper, fields,esRecordEntity.getRequest());
-            //构造redis的key
+            //构造 redis 的 key
             String key= getKey(esRecordEntity.getTaskRunId(),esRecordEntity.getEntranceDesc(),values);
-            return UniqModel.builder().save( !jedisCluster.exists(key)).uniqKey(key).build();
+                
+            // 根据模式选择不同的 Redis 操作方式
+            boolean exists;
+            if (jedisCluster != null) {
+                exists = jedisCluster.exists(key);
+            } else if (jedisPool != null) {
+                try (Jedis jedis = getJedis()) {
+                    exists = jedis.exists(key);
+                }
+            } else {
+                throw new RuntimeException("Redis connection not available");
+            }
+                
+            return UniqModel.builder().save(!exists).uniqKey(key).build();
         }catch (Throwable e){
             log.error("taskRunId:"+recordWrapper.getTaskRunId()+" entranceUri:"+recordInterface.getUniqueKey()+" "+e.getMessage(),e);
             return UniqModel.builder().save(true).build();
@@ -90,7 +119,7 @@ public class RecordRedisServiceImpl implements RecordRedisService {
      *
      * @param recordWrapper 记录包装器
      * @param recordTaskConfig 记录任务配置
-     * @param esRecordEntity ES记录实体
+     * @param esRecordEntity ES 记录实体
      * @return 是否需要保存记录以及唯一键信息
      */
     @Override
@@ -107,25 +136,51 @@ public class RecordRedisServiceImpl implements RecordRedisService {
             if(!StringUtils.isBlank(str)) {
                 List<String> fields = sp.splitToList(str);
                 List<Object> values = getRequestFields(recordWrapper, fields, esRecordEntity.getRequest());
-                //构造redis的key
+                //构造 redis 的 key
                 String key = getKey(esRecordEntity.getTaskRunId(), esRecordEntity.getEntranceDesc(), values);
+                    
+                // 根据模式选择不同的 Redis 操作方式
+                boolean exists;
+                if (jedisCluster != null) {
+                    exists = jedisCluster.exists(key);
+                } else if (jedisPool != null) {
+                    try (Jedis jedis = getJedis()) {
+                        exists = jedis.exists(key);
+                    }
+                } else {
+                    throw new RuntimeException("Redis connection not available");
+                }
+                    
                 //生成一个结果集
-                UniqModel uniqModel = UniqModel.builder().save(!jedisCluster.exists(key)).uniqKey(key).build();
+                UniqModel uniqModel = UniqModel.builder().save(!exists).uniqKey(key).build();
                 if (!uniqModel.isSave()) {
                     return "uniq request skip";
                 }
                 //持久化
                 updateUniqueStringToRedis(uniqModel);
             }
-
+    
             str = recordInterface.getUniqResponseDataFields();
             if(!StringUtils.isBlank(str)) {
                 List<String> fields = sp.splitToList(str);
                 List<Object> values = getResponseFields(recordWrapper, fields, esRecordEntity.getResponse());
-                //构造redis的key
+                //构造 redis 的 key
                 String key = getResponseKey(esRecordEntity.getTaskRunId(), esRecordEntity.getEntranceDesc(), values);
+                    
+                // 根据模式选择不同的 Redis 操作方式
+                boolean exists;
+                if (jedisCluster != null) {
+                    exists = jedisCluster.exists(key);
+                } else if (jedisPool != null) {
+                    try (Jedis jedis = getJedis()) {
+                        exists = jedis.exists(key);
+                    }
+                } else {
+                    throw new RuntimeException("Redis connection not available");
+                }
+                    
                 //生成一个结果集
-                UniqModel uniqModel = UniqModel.builder().save(!jedisCluster.exists(key)).uniqKey(key).build();
+                UniqModel uniqModel = UniqModel.builder().save(!exists).uniqKey(key).build();
                 if (!uniqModel.isSave()) {
                     return "uniq response skip";
                 }
@@ -142,26 +197,64 @@ public class RecordRedisServiceImpl implements RecordRedisService {
 
     @Override
     public void updateUniqueStringToRedis(UniqModel uniqModel) {
-        jedisCluster.setex(uniqModel.getUniqKey(),24 * 60 * 60,"XXXX");
+        if (jedisCluster != null) {
+            jedisCluster.setex(uniqModel.getUniqKey(), 24 * 60 * 60, "XXXX");
+        } else if (jedisPool != null) {
+            try (Jedis jedis = getJedis()) {
+                jedis.setex(uniqModel.getUniqKey(), 24 * 60 * 60, "XXXX");
+            }
+        } else {
+            throw new RuntimeException("Redis connection not available");
+        }
     }
 
     @Override
     public void saveRecordTraceToRedis(String taskRunId, String traceId) {
         String cacheKey = "record_trace_prefix_" + taskRunId;
-        jedisCluster.rpush(cacheKey, traceId);
+        if (jedisCluster != null) {
+            jedisCluster.rpush(cacheKey, traceId);
+        } else if (jedisPool != null) {
+            try (Jedis jedis = getJedis()) {
+                jedis.rpush(cacheKey, traceId);
+            }
+        } else {
+            throw new RuntimeException("Redis connection not available");
+        }
     }
 
     @Override
     public List<String> getRecordTracesFromRedis(String replayTaskRunId, String recordTaskRunId, int size) {
         String replayKey = "replay_position_cache_prefix_" + replayTaskRunId;
-        String position = jedisCluster.get(replayKey);
+        String position = null;
         long startPos = 0L;
+        
+        // 获取位置信息
+        if (jedisCluster != null) {
+            position = jedisCluster.get(replayKey);
+        } else if (jedisPool != null) {
+            try (Jedis jedis = getJedis()) {
+                position = jedis.get(replayKey);
+            }
+        } else {
+            throw new RuntimeException("Redis connection not available");
+        }
+        
         if (StringUtils.isNotBlank(position)) {
             startPos = Long.parseLong(position);
         }
-        long  stopPos=startPos+size-1;
+        long stopPos = startPos + size - 1;
         String recordKey = "record_trace_prefix_" + recordTaskRunId;
-        List<String> result = jedisCluster.lrange(recordKey, startPos, stopPos);
+        
+        List<String> result;
+        if (jedisCluster != null) {
+            result = jedisCluster.lrange(recordKey, startPos, stopPos);
+        } else if (jedisPool != null) {
+            try (Jedis jedis = getJedis()) {
+                result = jedis.lrange(recordKey, startPos, stopPos);
+            }
+        } else {
+            throw new RuntimeException("Redis connection not available");
+        }
 
         log.info("getRecordTracesFromRedis taskRunId:{},startPos:{},endPos:{},resultSize:{}",recordTaskRunId
         ,startPos,stopPos,result.size());
@@ -169,7 +262,18 @@ public class RecordRedisServiceImpl implements RecordRedisService {
         if (CollectionUtils.isEmpty(result)) {
             return result;
         }
-        jedisCluster.incrBy(replayKey, result.size());
+        
+        // 更新位置
+        if (jedisCluster != null) {
+            jedisCluster.incrBy(replayKey, result.size());
+        } else if (jedisPool != null) {
+            try (Jedis jedis = getJedis()) {
+                jedis.incrBy(replayKey, result.size());
+            }
+        } else {
+            throw new RuntimeException("Redis connection not available");
+        }
+        
         return result;
     }
 
